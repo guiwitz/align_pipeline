@@ -5,10 +5,27 @@ import pandas as pd
 import polars as pl
 import xgboost as xgb
 from align_toolbox.classification.qc_tools import compute_qc_features
-from align_toolbox.foundation.file_handling import extract_time_point, write_filemap
+from align_toolbox.foundation.file_handling import write_filemap
 from joblib import Parallel, delayed, load
 
-from align_pipeline import utils
+from align_pipeline import image_io, utils
+
+
+def compute_qc_features_from_refs(mask_ref, image_ref, **kwargs):
+    """compute_qc_features on TIFF paths or zarr references; None on failure."""
+    try:
+        mask = image_io.read_image(mask_ref)
+        image = None
+        if image_ref is not None:
+            image = image_io.read_image(image_ref)
+            if image.ndim > 3:
+                raise ValueError(
+                    "Input image has more than 3 dimensions, which is currently not supported."
+                )
+    except Exception as e:
+        print(f"Error while reading {mask_ref} / {image_ref}: {e}")
+        return None
+    return compute_qc_features(mask, image, **kwargs)
 
 
 def get_feature_pixelsize(model_path_and_classes, block_config):
@@ -56,12 +73,14 @@ def main(input_pickle, output_file, block_config, config, filemap, n_jobs=-1):
     feature_kwargs = {} if pixelsize is None else {"pixelsize": pixelsize}
     if mask_only:
         features = Parallel(n_jobs=n_jobs)(
-            delayed(compute_qc_features)(mask_path, None, **feature_kwargs)
+            delayed(compute_qc_features_from_refs)(mask_path, None, **feature_kwargs)
             for mask_path in input_masks
         )
     else:
         features = Parallel(n_jobs=n_jobs)(
-            delayed(compute_qc_features)(mask_path, image_path, **feature_kwargs)
+            delayed(compute_qc_features_from_refs)(
+                mask_path, image_path, **feature_kwargs
+            )
             for mask_path, image_path in zip(input_masks, input_images)
         )
 
@@ -177,7 +196,7 @@ def main(input_pickle, output_file, block_config, config, filemap, n_jobs=-1):
     rows = []
     for i, path in enumerate(input_masks):
         try:
-            time_point = extract_time_point(path, time_regex, point_regex)
+            time_point = image_io.get_time_point(path, time_regex, point_regex)
             rows.append(
                 {
                     "Time": time_point[0],

@@ -8,8 +8,8 @@ import os
 from abc import ABC, abstractmethod
 
 import numpy as np
-from align_toolbox.foundation.file_handling import add_dir_to_experiment_filemap
 
+from align_pipeline.image_io import add_dir_to_experiment_filemap
 from align_pipeline.utils import (
     create_linker_command,
     get_input_and_output_files,
@@ -46,6 +46,7 @@ OPTIONS_MAP = {
         "straightening_source",
         "straightening_masks",
         "keep_biggest_object",
+        "straightening_canvas_shape",
     ],
     "morphology_computation": [
         "rerun_morphology_computation",
@@ -104,6 +105,8 @@ DEFAULT_OPTIONS = {
     "straightening": {
         "rerun_straightening": [False],
         "keep_biggest_object": [False],
+        # [Y, X] canvas of zarr outputs; None derives it from the input size
+        "straightening_canvas_shape": [None],
     },
     "morphology_computation": {
         "rerun_morphology_computation": [False],

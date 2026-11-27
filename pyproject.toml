@@ -17,6 +17,7 @@ dependencies = [
     "pyarrow",
     "joblib",
     "tifffile",
+    "zarr>=3",  # one OME-Zarr store per Point, see align_pipeline/image_io.py
     "pyyaml",
     "lxml",
     "tqdm",  # used directly; not pulled in by align_toolbox

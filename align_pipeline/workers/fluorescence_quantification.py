@@ -2,12 +2,11 @@ import os
 
 import numpy as np
 import polars as pl
-from align_toolbox.foundation import image_handling
-from align_toolbox.foundation.file_handling import extract_time_point, write_filemap
+from align_toolbox.foundation.file_handling import write_filemap
 from align_toolbox.quantification import compute_fluorescence_in_mask
 from joblib import Parallel, delayed, parallel_config
 
-from align_pipeline import utils
+from align_pipeline import image_io, utils
 
 
 def quantify_fluorescence_from_file_path(
@@ -25,15 +24,17 @@ def quantify_fluorescence_from_file_path(
         aggregations = [aggregations]
 
     try:
-        time, point = extract_time_point(source_image_path, time_regex, point_regex)
+        time, point = image_io.get_time_point(
+            source_image_path, time_regex, point_regex
+        )
     except ValueError:
         print(f"Could not extract time and point from {source_image_path}.")
         return None
 
-    source_image = image_handling.read_tiff_file(
+    source_image = image_io.read_image(
         source_image_path, channels_to_keep=[source_image_channel]
     )
-    mask = image_handling.read_tiff_file(mask_path)
+    mask = image_io.read_image(mask_path)
 
     measurements = {
         "Time": time,

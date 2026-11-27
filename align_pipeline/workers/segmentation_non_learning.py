@@ -2,15 +2,13 @@ import logging
 import os
 
 import numpy as np
-from align_toolbox.foundation.image_handling import check_if_stack, read_tiff_file
 from align_toolbox.segmentation.segmentation_tools import (
     get_segmentation_function,
     segment_image,
 )
 from joblib import Parallel, delayed, parallel_config
-from tifffile import imwrite
 
-from align_pipeline import utils
+from align_pipeline import image_io, utils
 
 logging.basicConfig(level=logging.INFO)
 
@@ -26,7 +24,7 @@ def segment_and_save(
 ):
     """Segment image and save to output_path."""
     try:
-        image = read_tiff_file(image_path, channels_to_keep=channels).squeeze()
+        image = image_io.read_image(image_path, channels_to_keep=channels).squeeze()
         if not is_stack:
             mask = segment_image(
                 image,
@@ -62,7 +60,7 @@ def segment_and_save(
 
             metadata = {"axes": axes}
 
-        imwrite(
+        image_io.write_image(
             output_path,
             mask.astype(np.uint8),
             compression="zlib",
@@ -83,13 +81,23 @@ def main(input_pickle, output_pickle, block_config, n_jobs):
     segmentation_channels = block_config.get("segmentation_channels", None)
     segmentation_method = block_config.get("segmentation_method", None)
 
-    is_stack, (z_dim, t_dim) = check_if_stack(
+    is_stack, (z_dim, t_dim) = image_io.check_if_stack(
         input_files[0][0], channels_to_keep=segmentation_channels
     )
 
     assert not (
         t_dim > 1 and z_dim > 1
     ), "4D images with both time and z dimensions are not supported yet."
+
+    if image_io.is_zarr_ref(input_files[0][0]):
+        frame_shape = image_io.spatial_shape(input_files[0][0])
+        image_io.create_output_stores(
+            [f[0] for f in input_files],
+            output_files,
+            frame_shape,
+            np.uint8,
+            "zyx" if len(frame_shape) == 3 else "yx",
+        )
     if not is_stack:
         with parallel_config(backend="loky", n_jobs=n_jobs):
             Parallel()(

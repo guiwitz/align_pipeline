@@ -2,11 +2,11 @@ import logging
 import os
 
 import polars as pl
-from align_toolbox.foundation import image_handling, worm_features
-from align_toolbox.foundation.file_handling import extract_time_point, write_filemap
+from align_toolbox.foundation import worm_features
+from align_toolbox.foundation.file_handling import write_filemap
 from joblib import Parallel, delayed, parallel_config
 
-from align_pipeline import utils
+from align_pipeline import image_io, utils
 
 
 def compute_morphological_features_from_file_path(
@@ -18,7 +18,7 @@ def compute_morphological_features_from_file_path(
 ):
     """Compute the volume of a straightened mask."""
     try:
-        time, point = extract_time_point(
+        time, point = image_io.get_time_point(
             straightened_mask_path, time_regex, point_regex
         )
     except Exception as e:
@@ -28,7 +28,7 @@ def compute_morphological_features_from_file_path(
         )
         return None
 
-    str_mask = image_handling.read_tiff_file(straightened_mask_path)
+    str_mask = image_io.read_image(straightened_mask_path)
 
     features = worm_features.compute_mask_morphological_features(
         str_mask, pixelsize, features

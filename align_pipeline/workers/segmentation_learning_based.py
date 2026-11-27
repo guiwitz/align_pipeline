@@ -19,12 +19,45 @@ from align_toolbox.deep_learning.utils.dataset import (
 from align_toolbox.foundation import image_handling
 from cv2 import resize
 from joblib import Parallel, delayed, parallel_config
-from tifffile import imwrite
+from skimage.transform import rescale
 from torch.utils.data import DataLoader
 
-from align_pipeline import utils
+from align_pipeline import image_io, utils
 
 logging.basicConfig(level=logging.INFO)
+
+
+class ImageRefPredictionDataset(SegmentationPredictionDataset):
+    """SegmentationPredictionDataset that reads TIFF paths or zarr references."""
+
+    def __getitem__(self, i):
+        img_path = self.images[i]
+
+        try:
+            img = image_io.read_image(img_path, self.channels)
+
+            if self.transform is not None:
+                transformed = self.transform({"image": img})
+                img = transformed["image"]
+
+            if len(img.shape) == 2:
+                img = img[np.newaxis, ...]
+
+            if self.scale_factor != 1.0:
+                scale = tuple([self.scale_factor] * 2 + [1] * (img.ndim - 2))
+                img = np.moveaxis(img, [-2, -1], [0, 1])
+                img = rescale(
+                    img,
+                    scale=scale,
+                    preserve_range=True,
+                    anti_aliasing=True,
+                )
+                img = np.moveaxis(img, [0, 1], [-2, -1])
+
+            return img_path, img.astype(np.float32), img.shape
+        except Exception as e:
+            print(f"Error loading image {img_path}: {e}")
+            return img_path, None, None
 
 
 def prefetch_images_cellpose(raw_paths, channel, prefetch=8):
@@ -32,7 +65,7 @@ def prefetch_images_cellpose(raw_paths, channel, prefetch=8):
 
     def producer():
         for raw_path in raw_paths:
-            raw = image_handling.read_tiff_file(raw_path, channels_to_keep=[channel])
+            raw = image_io.read_image(raw_path, channels_to_keep=[channel])
             raw = np.expand_dims(raw, axis=-1)
             q.put((raw_path, raw))
         q.put(None)
@@ -104,7 +137,7 @@ def predict_batch(model, images, image_shapes, device, n_classes, scale_factor=1
 
 def save_prediction(prediction, output_path, z_dim=None, t_dim=None):
     if z_dim is None or t_dim is None:
-        imwrite(output_path, prediction, compression="zlib")
+        image_io.write_image(output_path, prediction, compression="zlib")
     else:
         if t_dim > 1 and z_dim > 1:
             axes = "TZYX"
@@ -116,7 +149,7 @@ def save_prediction(prediction, output_path, z_dim=None, t_dim=None):
             axes = "ZYX"  # Default to Z-stack
 
         metadata = {"axes": axes}
-        imwrite(
+        image_io.write_image(
             output_path, prediction, compression="zlib", ome=True, metadata=metadata
         )
 
@@ -155,7 +188,7 @@ def deep_learning_segmentation(
     model.eval()
 
     if not is_stack:
-        dataset = SegmentationPredictionDataset(
+        dataset = ImageRefPredictionDataset(
             input_files,
             segmentation_channels,
             preprocessing_fn,
@@ -215,7 +248,7 @@ def deep_learning_segmentation(
         # it's suboptimal, but for now we treat each image individually
         for input_file, output_file in zip(input_files, output_files):
             dataset = StackPredictionDataset(
-                input_file[0],
+                image_io.read_image(input_file[0], segmentation_channels),
                 channels=segmentation_channels,
                 transform=preprocessing_fn,
                 enforce_divisibility_by=32,
@@ -309,7 +342,7 @@ def main(input_pickle, output_pickle, block_config, n_jobs):
 
     segmentation_channels = block_config.get("segmentation_channels", None)
 
-    is_stack, (z_dim, t_dim) = image_handling.check_if_stack(
+    is_stack, (z_dim, t_dim) = image_io.check_if_stack(
         input_files[0][0], channels_to_keep=segmentation_channels
     )
 
@@ -320,6 +353,19 @@ def main(input_pickle, output_pickle, block_config, n_jobs):
     assert not (
         t_dim > 1 and z_dim > 1
     ), "4D images with both time and z dimensions are not supported yet."
+
+    if image_io.is_zarr_ref(input_files[0][0]):
+        frame_shape = image_io.spatial_shape(input_files[0][0])
+        mask_dtype = (
+            np.uint16 if block_config["segmentation_method"] == "cellpose" else np.uint8
+        )
+        image_io.create_output_stores(
+            [f[0] for f in input_files],
+            output_files,
+            frame_shape,
+            mask_dtype,
+            "zyx" if len(frame_shape) == 3 else "yx",
+        )
 
     if block_config["segmentation_method"] == "deep_learning":
         deep_learning_segmentation(

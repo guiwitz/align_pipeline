@@ -13,6 +13,7 @@ dependencies:
   - pyarrow
   - bottleneck
   - numcodecs
+  - zarr>=3
   - pip
 
   # development dependencies
