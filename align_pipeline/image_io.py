@@ -1,23 +1,30 @@
 """Image I/O for the pipeline: images are either one TIFF per (Time, Point), or
-one OME-Zarr store per Point holding all its time points.
+OME-Zarr stores in one of two layouts:
+
+- one store per Point holding all its time points along a first `t` axis,
+- one store per Time holding all its positions along a first `p` axis.
 
 A filemap cell always holds a single string. For TIFF it is the file path; for
-zarr it is a reference `<store>.zarr::t=<index>` to one time point of a store.
-The Point of a zarr reference comes from `point_regex` applied to the store
-name (e.g. `exp_Point3.zarr`), its Time is the index along the store's t axis.
+zarr it is a reference `<store>.zarr::t=<index>` (per-Point store) or
+`<store>.zarr::p=<index>` (per-Time store) to one frame of a store. For a
+per-Point store, Point comes from `point_regex` applied to the store name (e.g.
+`exp_Point3.zarr`) and Time is the index along t. For a per-Time store, Time
+comes from `time_regex` applied to the store name (e.g. `exp_Time100.zarr`) and
+Point from `point_regex` applied to the label of the position in the store's
+`positions` attribute (e.g. `{"Point": 3}` -> "Point3"), else the p index.
 
 Images are returned in the layout `read_tiff_file` gives for the equivalent
 TIFF -- (Z, C, Y, X) with singleton Z/C dropped -- so the workers do not depend
 on the storage format.
 
-Zarr stores written by the pipeline are unsharded with one chunk per time
-point, so parallel workers writing different time points of the same store
-never touch the same file. Stores are created (and their metadata written) once
-by the parent worker process before the parallel writes, see
-`create_output_stores`. A store can be "padded" for images whose YX size varies
-between time points (straightened worms): each frame is written in the top-left
-corner of a fixed canvas and its real YX shape is stored in the `frame_shape`
-array of the store, which `read_image` uses to crop it back.
+Zarr stores written by the pipeline have the layout of their input store, are
+unsharded and hold one chunk per frame, so parallel workers writing different
+frames of the same store never touch the same file. Stores are created (and
+their metadata written) once by the parent worker process before the parallel
+writes, see `create_output_stores`. A store can be "padded" for images whose YX
+size varies between frames (straightened worms): each frame is written in the
+top-left corner of a fixed canvas and its real YX shape is stored in the
+`frame_shape` array of the store, which `read_image` uses to crop it back.
 """
 
 import logging
@@ -33,7 +40,11 @@ from tifffile import imwrite
 
 ZARR_SUFFIX = ".zarr"
 REF_SEP = "::t="
+POSITION_REF_SEP = "::p="
+# Leading axis of a store -> separator of its references.
+_REF_SEPS = {"t": REF_SEP, "p": POSITION_REF_SEP}
 FRAME_SHAPE_ARRAY = "frame_shape"
+POSITIONS_ATTR = "positions"
 
 # Axis order of the TIFF layout and of an OME-Zarr frame (the store without t).
 _TIFF_ORDER = ("z", "c", "y", "x")
@@ -62,27 +73,65 @@ def _unwrap(ref):
 
 def is_zarr_ref(ref):
     ref = _unwrap(ref)
-    return isinstance(ref, str) and REF_SEP in ref
+    return isinstance(ref, str) and any(sep in ref for sep in _REF_SEPS.values())
 
 
-def make_ref(store, t):
-    return f"{os.fspath(store)}{REF_SEP}{int(t)}"
+def make_ref(store, index, axis="t"):
+    """Reference to frame index of store along its leading axis ("t" or "p")."""
+    return f"{os.fspath(store)}{_REF_SEPS[axis]}{int(index)}"
+
+
+def parse_ref_axis(ref):
+    """(store, leading axis, index) of a zarr reference."""
+    ref = _unwrap(ref)
+    for axis, sep in _REF_SEPS.items():
+        if sep in ref:
+            store, index = ref.rsplit(sep, 1)
+            return store, axis, int(index)
+    raise ValueError(f"{ref} is not a zarr reference.")
 
 
 def parse_ref(ref):
-    store, t = _unwrap(ref).rsplit(REF_SEP, 1)
-    return store, int(t)
+    """(store, index) of a zarr reference, index along the store's leading axis."""
+    store, _, index = parse_ref_axis(ref)
+    return store, index
 
 
 def output_ref(input_ref, output_dir):
     """Output counterpart of an input image in output_dir: same file name for a
-    TIFF, the same time point of a same-named store for zarr."""
+    TIFF, the same frame of a same-named store for zarr."""
     input_ref = _unwrap(input_ref).strip()
     if is_zarr_ref(input_ref):
-        store, t = parse_ref(input_ref)
+        store, axis, index = parse_ref_axis(input_ref)
         name = os.path.basename(os.path.normpath(store))
-        return make_ref(os.path.join(output_dir, name), t)
+        return make_ref(os.path.join(output_dir, name), index, axis)
     return os.path.join(output_dir, os.path.basename(input_ref))
+
+
+def _store_name(store):
+    return os.path.basename(os.path.normpath(store))
+
+
+def _position_points(root, point_regex):
+    """Point of each position of a per-Time store: point_regex applied to the
+    position label (e.g. {"Point": 3} -> "Point3"), else the p index."""
+    n_positions = _image_array(root)[0].shape[0]
+    labels = root.attrs.get(POSITIONS_ATTR) or []
+    points = []
+    for p in range(n_positions):
+        label = labels[p] if p < len(labels) else None
+        if isinstance(label, dict):
+            label = "_".join(f"{key}{value}" for key, value in label.items())
+        match = re.search(point_regex, str(label)) if label is not None else None
+        points.append(int(match.group(1)) if match else p)
+    return points
+
+
+def _store_time(store, time_regex):
+    match = re.search(time_regex, _store_name(store))
+    if match is None:
+        raise ValueError(f"Could not extract time from store name {store}.")
+    return int(match.group(1))
 
 
 def get_time_point(ref, time_regex=r"Time(\d+)", point_regex=r"Point(\d+)"):
@@ -90,30 +139,51 @@ def get_time_point(ref, time_regex=r"Time(\d+)", point_regex=r"Point(\d+)"):
     ref = _unwrap(ref)
     if not is_zarr_ref(ref):
         return file_handling.extract_time_point(ref, time_regex, point_regex)
-    store, t = parse_ref(ref)
-    match = re.search(point_regex, os.path.basename(os.path.normpath(store)))
+    store, axis, index = parse_ref_axis(ref)
+    if axis == "p":
+        root = zarr.open_group(store, mode="r")
+        return (
+            _store_time(store, time_regex),
+            _position_points(root, point_regex)[index],
+        )
+    match = re.search(point_regex, _store_name(store))
     if match is None:
         raise ValueError(f"Could not extract point from store name {store}.")
-    return t, int(match.group(1))
+    return index, int(match.group(1))
 
 
 # ---- Store layout ----
 
 
-def _open_image_array(store, mode="r"):
-    root = zarr.open_group(store, mode=mode)
+def _image_array(root):
     multiscale = root.attrs["ome"]["multiscales"][0]
     axes = [axis["name"] for axis in multiscale["axes"]]
-    if axes[0] != "t":
-        raise ValueError(f"{store}: expected t as first axis, got {axes}")
-    return root, root[multiscale["datasets"][0]["path"]], axes
+    return root[multiscale["datasets"][0]["path"]], axes
+
+
+def _open_image_array(store, mode="r"):
+    """(root group, image array, axis names) of a store. The leading axis of the
+    array (t or p) indexes the frames the references point to."""
+    root = zarr.open_group(store, mode=mode)
+    arr, axes = _image_array(root)
+    if axes[0] not in _REF_SEPS or any(axis in axes[1:] for axis in _REF_SEPS):
+        raise ValueError(
+            f"{store}: expected t or p as first (and only leading) axis, got {axes}"
+        )
+    return root, arr, axes
 
 
 def _frame_shapes(root):
     return root[FRAME_SHAPE_ARRAY] if FRAME_SHAPE_ARRAY in root else None
 
 
-def n_timepoints(store):
+def leading_axis(store):
+    """Leading axis of a store: "t" (one store per Point) or "p" (per Time)."""
+    return _open_image_array(store)[2][0]
+
+
+def n_frames(store):
+    """Number of frames of a store along its leading axis."""
     return _open_image_array(store)[1].shape[0]
 
 
@@ -127,8 +197,8 @@ def list_zarr_stores(dir_path):
     )
 
 
-def _t_per_chunk_file(arr):
-    # Time points stored in one chunk file (a whole shard when sharded).
+def _frames_per_chunk_file(arr):
+    # Frames stored in one chunk file (a whole shard when sharded).
     return (arr.shards or arr.chunks)[0]
 
 
@@ -141,16 +211,16 @@ def _chunk_dir(store, arr):
     return os.path.join(store, *arr.path.split("/"), "c")
 
 
-def written_timepoints(store):
-    """Time indices of a store that have data on disk. With sharding, every time
-    point of an existing shard counts as written."""
+def written_frames(store):
+    """Indices along the leading axis of a store that have data on disk. With
+    sharding, every frame of an existing shard counts as written."""
     _, arr, _ = _open_image_array(store)
     chunk_dir = _chunk_dir(store, arr)
     if chunk_dir is None:
         return list(range(arr.shape[0]))
     if not os.path.isdir(chunk_dir):
         return []
-    per_file = _t_per_chunk_file(arr)
+    per_file = _frames_per_chunk_file(arr)
     written = set()
     for name in os.listdir(chunk_dir):
         if name.isdigit():
@@ -160,23 +230,24 @@ def written_timepoints(store):
 
 
 def exists(ref):
-    """Whether an image exists: the file for a TIFF, the time point's chunk for zarr."""
+    """Whether an image exists: the file for a TIFF, the frame's chunk for zarr."""
     ref = _unwrap(ref)
     if not is_zarr_ref(ref):
         return os.path.exists(ref)
-    store, t = parse_ref(ref)
+    store, axis, index = parse_ref_axis(ref)
     if not os.path.isdir(store):
         return False
     try:
-        _, arr, _ = _open_image_array(store)
+        _, arr, axes = _open_image_array(store)
     except Exception:
         return False
-    if not 0 <= t < arr.shape[0]:
+    if axes[0] != axis or not 0 <= index < arr.shape[0]:
         return False
     chunk_dir = _chunk_dir(store, arr)
     if chunk_dir is None:
         return True
-    return os.path.exists(os.path.join(chunk_dir, str(t // _t_per_chunk_file(arr))))
+    chunk_file = str(index // _frames_per_chunk_file(arr))
+    return os.path.exists(os.path.join(chunk_dir, chunk_file))
 
 
 # ---- Reading ----
@@ -238,7 +309,7 @@ def n_channels(ref):
 
 def check_if_stack(ref, channels_to_keep=None):
     """`check_if_stack` of align_toolbox: (is_stack, (z_dim, t_dim)). A zarr
-    reference is a single time point, so t_dim is always 1."""
+    reference is a single frame, so t_dim is always 1."""
     ref = _unwrap(ref)
     if not is_zarr_ref(ref):
         return image_handling.check_if_stack(ref, channels_to_keep=channels_to_keep)
@@ -261,7 +332,8 @@ def _time_scale_in_seconds(root, axes):
 
 def get_acquisition_date(ref):
     """Acquisition date of an image. For zarr: the `acquisition_dates` attribute
-    (one per time point) if present, else the store's `acquisition_date` (of its
+    (one per frame) if present. Else, for a per-Time store, its
+    `acquisition_date`; for a per-Point store, its `acquisition_date` (of its
     first time point) plus t times the time increment."""
     ref = _unwrap(ref)
     if ref is None:
@@ -275,6 +347,8 @@ def get_acquisition_date(ref):
         if dates is not None:
             return datetime.fromisoformat(dates[t]) if dates[t] else None
         first_date = root.attrs.get("acquisition_date")
+        if axes[0] == "p":
+            return datetime.fromisoformat(first_date) if first_date else None
         increment = _time_scale_in_seconds(root, axes)
         if first_date is None or increment is None:
             return None
@@ -287,12 +361,40 @@ def get_acquisition_date(ref):
 # ---- Filemaps ----
 
 
+def _store_rows(store, time_regex, point_regex, only_written):
+    # (Time, Point, ref) of each frame of a store, ref None if not written.
+    root, arr, axes = _open_image_array(store)
+    axis = axes[0]
+    if axis == "p":
+        time = _store_time(store, time_regex)
+        keys = [(time, point) for point in _position_points(root, point_regex)]
+    else:
+        match = re.search(point_regex, _store_name(store))
+        if match is None:
+            raise ValueError(f"no point matching {point_regex}")
+        keys = [(t, int(match.group(1))) for t in range(arr.shape[0])]
+    written = set(written_frames(store)) if only_written else None
+    return [
+        {
+            "Time": time,
+            "Point": point,
+            "ImagePath": (
+                make_ref(store, index, axis)
+                if written is None or index in written
+                else None
+            ),
+        }
+        for index, (time, point) in enumerate(keys)
+    ]
+
+
 def get_dir_filemap(
     dir_path, time_regex=r"Time(\d+)", point_regex=r"Point(\d+)", only_written=True
 ):
     """Filemap (Time, Point, ImagePath) of a directory. A directory of zarr
-    stores gives one row per time point of each store, Point taken from the
-    store name; with only_written, time points without data are left null.
+    stores gives one row per frame of each store: per time point of a per-Point
+    store (Point from the store name), or per position of a per-Time store (Time
+    from the store name). With only_written, frames without data are left null.
     Any other directory is handled by align_toolbox (one TIFF per row)."""
     stores = list_zarr_stores(dir_path)
     if not stores:
@@ -300,24 +402,10 @@ def get_dir_filemap(
 
     rows = []
     for store in stores:
-        name = os.path.basename(store)
-        match = re.search(point_regex, name)
-        if match is None:
-            logging.warning(f"Skipping {name}: no point matching {point_regex}.")
-            continue
-        point = int(match.group(1))
-        n_t = n_timepoints(store)
-        written = set(written_timepoints(store)) if only_written else None
-        rows.extend(
-            {
-                "Time": t,
-                "Point": point,
-                "ImagePath": (
-                    make_ref(store, t) if written is None or t in written else None
-                ),
-            }
-            for t in range(n_t)
-        )
+        try:
+            rows.extend(_store_rows(store, time_regex, point_regex, only_written))
+        except ValueError as e:
+            logging.warning(f"Skipping {_store_name(store)}: {e}")
     filemap = pl.DataFrame(
         rows, schema={"Time": pl.Int64, "Point": pl.Int64, "ImagePath": pl.String}
     )
@@ -347,24 +435,26 @@ def _ome_frame_axes(axes):
     return [axis for axis in _OME_ORDER if axis in axes]
 
 
-def _input_scales(input_ref):
-    # Per-axis scale of the input store, to carry pixel size and time step over.
+def _input_store_info(input_ref):
+    # Per-axis scale and unit of the input store, to carry pixel size and time
+    # step over, and its positions labels (per-Time stores).
     try:
         root, _, axes = _open_image_array(parse_ref(input_ref)[0])
+        positions = root.attrs.get(POSITIONS_ATTR)
         multiscale = root.attrs["ome"]["multiscales"][0]
+        units = {a["name"]: a.get("unit") for a in multiscale["axes"]}
         for transform in multiscale["datasets"][0]["coordinateTransformations"]:
             if transform.get("type") == "scale":
-                units = {a["name"]: a.get("unit") for a in multiscale["axes"]}
-                return dict(zip(axes, transform["scale"])), units
+                return dict(zip(axes, transform["scale"])), units, positions
+        return {}, units, positions
     except Exception:
-        pass
-    return {}, {}
+        return {}, {}, None
 
 
-def _create_store(store, n_t, frame_shape, dtype, axes, padded, input_ref):
-    scales, units = _input_scales(input_ref)
-    store_axes = ["t", *axes]
-    shape = (n_t, *frame_shape)
+def _create_store(store, n_frames, frame_shape, dtype, axes, padded, input_ref, lead):
+    scales, units, positions = _input_store_info(input_ref)
+    store_axes = [lead, *axes]
+    shape = (n_frames, *frame_shape)
     root = zarr.open_group(store, mode="w")
     root.create_array(
         "s0",
@@ -377,15 +467,19 @@ def _create_store(store, n_t, frame_shape, dtype, axes, padded, input_ref):
     if padded:
         root.create_array(
             FRAME_SHAPE_ARRAY,
-            shape=(n_t, 2),
+            shape=(n_frames, 2),
             chunks=(1, 2),
             dtype="int32",
             fill_value=0,
         )
-    axis_types = {"t": "time", "c": "channel"}
+    # p (positions) is not an OME axis type, so it is left untyped.
+    axis_types = {"t": "time", "c": "channel", "p": None}
     ome_axes = []
     for axis in store_axes:
-        entry = {"name": axis, "type": axis_types.get(axis, "space")}
+        entry = {"name": axis}
+        axis_type = axis_types.get(axis, "space")
+        if axis_type:
+            entry["type"] = axis_type
         if units.get(axis):
             entry["unit"] = units[axis]
         ome_axes.append(entry)
@@ -412,26 +506,30 @@ def _create_store(store, n_t, frame_shape, dtype, axes, padded, input_ref):
             }
         ],
     }
+    # Positions identify the Point of each frame of a per-Time store.
+    if lead == "p" and positions is not None:
+        root.attrs[POSITIONS_ATTR] = positions
 
 
-def _grow_store(store, n_t):
+def _grow_store(store, n_frames):
     root, arr, _ = _open_image_array(store, mode="r+")
-    if arr.shape[0] < n_t:
-        arr.resize((n_t, *arr.shape[1:]))
+    if arr.shape[0] < n_frames:
+        arr.resize((n_frames, *arr.shape[1:]))
         shapes = _frame_shapes(root)
         if shapes is not None:
-            shapes.resize((n_t, 2))
+            shapes.resize((n_frames, 2))
 
 
 def create_output_stores(
     input_refs, output_refs, frame_shape, dtype, axes, padded=False
 ):
     """Create the zarr stores the output_refs point to, before any parallel
-    write. frame_shape/axes describe one time point in TIFF layout (axes e.g.
+    write. frame_shape/axes describe one frame in TIFF layout (axes e.g.
     "yx", "cyx", "zyx", "zcyx"); for a padded store frame_shape ends with the
-    YX canvas. Each store gets as many time points as its input store. Existing
-    stores are kept (and grown if the input gained time points), so that a
-    partial run resumes. Does nothing for TIFF outputs."""
+    YX canvas. Each store gets the leading axis (t or p) of its references and
+    as many frames as its input store. Existing stores are kept (and grown if
+    the input gained frames), so that a partial run resumes. Does nothing for
+    TIFF outputs."""
     axes = list(axes)
     if len(axes) != len(frame_shape):
         raise ValueError(f"axes {axes} do not match frame shape {frame_shape}")
@@ -444,30 +542,33 @@ def create_output_stores(
         if not is_zarr_ref(out_ref):
             continue
         input_ref = _unwrap(input_ref)
-        store = parse_ref(out_ref)[0]
-        n_t = parse_ref(out_ref)[1] + 1
+        store, lead, index = parse_ref_axis(out_ref)
+        count = index + 1
         if is_zarr_ref(input_ref):
-            n_t = max(n_t, n_timepoints(parse_ref(input_ref)[0]))
-        previous = stores.get(store, (0, input_ref))
-        stores[store] = (max(previous[0], n_t), previous[1])
+            count = max(count, n_frames(parse_ref(input_ref)[0]))
+        previous = stores.get(store, (0, input_ref, lead))
+        stores[store] = (max(previous[0], count), previous[1], lead)
 
-    for store, (n_t, input_ref) in stores.items():
+    for store, (count, input_ref, lead) in stores.items():
         if os.path.isdir(store):
             _, arr, existing_axes = _open_image_array(store)
             if (
                 tuple(arr.shape[1:]) != ome_shape
-                or existing_axes[1:] != ome_axes
+                or existing_axes != [lead, *ome_axes]
                 or arr.dtype != np.dtype(dtype)
             ):
                 raise ValueError(
                     f"Existing store {store} has frame shape {arr.shape[1:]} "
-                    f"({existing_axes}, {arr.dtype}) but {ome_shape} ({ome_axes}, "
-                    f"{np.dtype(dtype)}) is needed. Delete it to recreate it."
+                    f"({existing_axes}, {arr.dtype}) but {ome_shape} "
+                    f"({[lead, *ome_axes]}, {np.dtype(dtype)}) is needed. "
+                    "Delete it to recreate it."
                 )
-            _grow_store(store, n_t)
+            _grow_store(store, count)
         else:
             os.makedirs(os.path.dirname(store), exist_ok=True)
-            _create_store(store, n_t, ome_shape, dtype, ome_axes, padded, input_ref)
+            _create_store(
+                store, count, ome_shape, dtype, ome_axes, padded, input_ref, lead
+            )
 
 
 def _conform(image, frame_shape):

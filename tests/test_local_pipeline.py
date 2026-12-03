@@ -1244,3 +1244,156 @@ def test_local_pipeline_on_zarr_input(tmp_path):
     result = _run_pipeline(config_path, ["--temp_dir", str(tmp_path / "pipeline_temp")])
     assert result.returncode == 0, f"rerun failed:\n{result.stdout}\n{result.stderr}"
     assert chunk.stat().st_mtime_ns == written_at
+
+
+# ---- OME-Zarr input/output (one store per Time) ----
+
+
+def _write_time_store(path, frames, positions, acquisition_date=None):
+    # A store laid out like tiffseries2zarr writes it with group_by="time":
+    # (p, c, y, x), positions labelled in the `positions` attribute.
+    zarr = pytest.importorskip("zarr")
+    root = zarr.open_group(str(path), mode="w")
+    array = root.create_array(
+        "s0",
+        shape=frames.shape,
+        chunks=(1, 1, *frames.shape[-2:]),
+        shards=frames.shape,
+        dtype=frames.dtype,
+        dimension_names=["p", "c", "y", "x"],
+    )
+    array[:] = frames
+    root.attrs["ome"] = {
+        "version": "0.5",
+        "multiscales": [
+            {
+                "axes": [
+                    {"name": "p"},
+                    {"name": "c", "type": "channel"},
+                    {"name": "y", "type": "space", "unit": "micrometer"},
+                    {"name": "x", "type": "space", "unit": "micrometer"},
+                ],
+                "datasets": [
+                    {
+                        "path": "s0",
+                        "coordinateTransformations": [
+                            {"type": "scale", "scale": [1.0, 1.0, 0.65, 0.65]}
+                        ],
+                    }
+                ],
+            }
+        ],
+    }
+    root.attrs["positions"] = positions
+    if acquisition_date is not None:
+        root.attrs["acquisition_date"] = acquisition_date
+
+
+def test_image_io_reads_per_time_layout(tmp_path):
+    from align_pipeline import image_io
+
+    raw = tmp_path / "raw"
+    _write_time_store(
+        raw / "exp_Time4.zarr",
+        _worm_frames(2),
+        [{"Point": 3}, {"Point": 7}],
+        acquisition_date="2026-01-01T10:00:00",
+    )
+    filemap = image_io.get_dir_filemap(str(raw))
+    assert filemap.select("Point", "Time").rows() == [(3, 4), (7, 4)]
+
+    ref = filemap["ImagePath"][1]
+    assert ref == image_io.make_ref(raw / "exp_Time4.zarr", 1, "p")
+    assert image_io.get_time_point(ref) == (4, 7)
+    assert image_io.read_image(ref).shape == (3, 128, 128)
+    assert image_io.read_image(ref, channels_to_keep=[1]).max() == 7
+    assert image_io.get_acquisition_date(ref).isoformat() == "2026-01-01T10:00:00"
+
+    # Outputs are per-Time stores too, keeping the positions of their input.
+    inputs = filemap["ImagePath"].to_list()
+    outputs = [image_io.output_ref(r, str(tmp_path / "seg")) for r in inputs]
+    image_io.create_output_stores(inputs, outputs, (128, 128), np.uint8, "yx")
+    image_io.write_image(outputs[1], np.ones((128, 128), dtype=np.uint8))
+    assert image_io.exists(outputs[1]) and not image_io.exists(outputs[0])
+    assert image_io.get_time_point(outputs[1]) == (4, 7)
+    assert image_io.get_dir_filemap(str(tmp_path / "seg"))["ImagePath"].to_list() == [
+        None,
+        outputs[1],
+    ]
+
+
+def test_run_timepoint_script_processes_time_points_incrementally(tmp_path):
+    pytest.importorskip("zarr")
+    from align_pipeline import image_io
+
+    dataset = tmp_path / "dataset"
+    positions = [{"Point": 0}, {"Point": 1}]
+    _write_time_store(
+        dataset / "Time0.zarr",
+        _worm_frames(2, [50, 40]),
+        positions,
+        "2026-01-01T10:00:00",
+    )
+    _write_time_store(
+        dataset / "Time1.zarr",
+        _worm_frames(2, [60, 45]),
+        positions,
+        "2026-01-01T10:10:00",
+    )
+    experiment = tmp_path / "exp"
+    experiment.mkdir()
+    config_path = _build_experiment(
+        tmp_path / "unused",
+        config_experiment_dir=str(experiment),
+        extra_config={
+            "get_experiment_time": True,
+            "rerun_morphology_computation": [True],
+        },
+    )
+
+    def run(store):
+        return subprocess.run(
+            [
+                sys.executable,
+                os.path.join(REPO_ROOT, "tools", "run_timepoint.py"),
+                str(store),
+                "-c",
+                str(config_path),
+                "-t",
+                str(tmp_path / "pipeline_temp"),
+            ],
+            cwd=REPO_ROOT,
+            env=dict(os.environ, PYTHONPATH=REPO_ROOT),
+            capture_output=True,
+            text=True,
+        )
+
+    for store in ("Time0.zarr", "Time1.zarr"):
+        result = run(dataset / store)
+        assert result.returncode == 0, f"failed:\n{result.stdout}\n{result.stderr}"
+        assert (experiment / "raw" / store).is_symlink()
+
+    seg = experiment / "analysis" / "ch1_seg"
+    assert sorted(p.name for p in seg.iterdir()) == ["Time0.zarr", "Time1.zarr"]
+    mask = image_io.read_image(image_io.make_ref(seg / "Time1.zarr", 0, "p"))
+    assert mask[50, 70] > 0 and mask[50, 90] == 0
+
+    report = experiment / "analysis" / "report"
+    with open(report / "analysis_filemap.csv", newline="") as f:
+        rows = {(int(r["Time"]), int(r["Point"])): r for r in csv.DictReader(f)}
+    assert sorted(rows) == [(0, 0), (0, 1), (1, 0), (1, 1)]
+    assert float(rows[(1, 1)]["ExperimentTime"]) == 600
+    # The report block was rerun, so it covers both time points.
+    with open(report / "ch1_seg_morphology.csv", newline="") as f:
+        areas = {
+            (int(r["Time"]), int(r["Point"])): float(r["ch1_seg_area"])
+            for r in csv.DictReader(f)
+        }
+    assert sorted(areas) == sorted(rows)
+    assert areas[(0, 0)] < areas[(1, 0)] and areas[(0, 1)] < areas[(1, 1)]
+
+    # An unrelated store with the same name in the raw dir is not replaced.
+    other = tmp_path / "other" / "Time1.zarr"
+    _write_time_store(other, _worm_frames(1), positions[:1])
+    result = run(other)
+    assert result.returncode != 0 and "exists and is not" in result.stderr
